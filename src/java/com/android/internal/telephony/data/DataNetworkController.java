@@ -39,6 +39,7 @@ import android.os.AsyncResult;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.telecom.TelecomManager;
 import android.telephony.AccessNetworkConstants;
@@ -246,6 +247,10 @@ public class DataNetworkController extends Handler {
     private static final long REEVALUATE_UNSATISFIED_NETWORK_REQUESTS_AFTER_DETACHED_DELAY_MILLIS =
             TimeUnit.SECONDS.toMillis(1);
 
+    /** Extra wake lock time after the retry delay, so the re-evaluation itself can run. */
+    private static final long RETRY_AFTER_DISCONNECT_WAKE_LOCK_MARGIN_MILLIS =
+            TimeUnit.SECONDS.toMillis(1);
+
     /**
      * The guard timer in milliseconds to limit querying the data usage api stats frequently
      */
@@ -285,6 +290,8 @@ public class DataNetworkController extends Handler {
     private final TelecomManager mTelecomManager;
     @NonNull
     private final NetworkPolicyManager mNetworkPolicyManager;
+    @NonNull
+    private final PowerManager.WakeLock mRetryAfterDisconnectWakeLock;
     @NonNull
     private final SparseArray<DataServiceManager> mDataServiceManagers = new SparseArray<>();
 
@@ -1014,6 +1021,10 @@ public class DataNetworkController extends Handler {
         mImsManager = mPhone.getContext().getSystemService(ImsManager.class);
         mNetworkPolicyManager = mPhone.getContext().getSystemService(NetworkPolicyManager.class);
         mTelecomManager = mPhone.getContext().getSystemService(TelecomManager.class);
+        mRetryAfterDisconnectWakeLock = mPhone.getContext().getSystemService(PowerManager.class)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                        "DataNetworkController:RetryAfterDisconnect");
+        mRetryAfterDisconnectWakeLock.setReferenceCounted(false);
 
         // Use the raw one from ServiceStateTracker instead of the combined one from
         // mPhone.getServiceState().
@@ -3381,6 +3392,12 @@ public class DataNetworkController extends Handler {
         // Immediately reestablish on target transport if network was torn down due to policy
         long delayMillis = tearDownReason == DataNetwork.TEAR_DOWN_REASON_HANDOVER_NOT_ALLOWED
                 ? 0 : mDataConfigManager.getRetrySetupAfterDisconnectMillis();
+        // Handler delays stop in suspend; stay awake so IMS comes back on time.
+        if (delayMillis > 0 && dataNetwork.getNetworkCapabilities().hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_IMS)) {
+            mRetryAfterDisconnectWakeLock.acquire(
+                    delayMillis + RETRY_AFTER_DISCONNECT_WAKE_LOCK_MARGIN_MILLIS);
+        }
         // Sometimes network was unsolicitedly reported lost for reasons. We should re-evaluate
         // and see if data network can be re-established again.
         sendMessageDelayed(obtainMessage(EVENT_REEVALUATE_UNSATISFIED_NETWORK_REQUESTS,
